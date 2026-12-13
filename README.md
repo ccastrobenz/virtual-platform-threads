@@ -46,6 +46,62 @@ done
 
 Con `all`, los modos comparten JVM y se ejecutan en un orden fijo. Las cifras sirven para comparar este escenario y pueden variar con el equipo, el calentamiento, el GC y la grabación. En esta simulación, la dependencia admite todas las esperas en paralelo. Con una base de datos o API real, el pool de conexiones, los límites de cuota y la latencia de la dependencia también determinan el rendimiento.
 
+## Comparar los cinco modos con HTTP real
+
+El servidor escucha en `127.0.0.1` y atiende `/call` por HTTP/1.1 en una JVM aparte. La latencia y la capacidad del servidor se configuran de forma independiente del límite de solicitudes en vuelo del cliente. Los cuatro modos originales usan `HttpClient.send`. El quinto, `async`, usa `HttpClient.sendAsync`, con el mismo límite y formato de respuesta. Cada proceso cliente reutiliza un solo `HttpClient` y calienta hasta un lote del tamaño de su límite antes de medir. [Documentación de `HttpClient` en JDK 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.html)
+
+Compila con el JDK 25 como en el benchmark original y deja el servidor en ejecución en una terminal. Los argumentos son puerto, latencia en milisegundos, capacidad de servicio y, opcionalmente, cada cuántas llamadas responder con HTTP 503. La capacidad es el número máximo de llamadas a `/call` que ejecutan la espera del servidor en paralelo.
+
+```bash
+java -Xms128m -Xmx128m -cp out poc.concurrency.LatencyServer 8080 30 64
+```
+
+En otra terminal, ejecuta una ráfaga de 5.000 solicitudes para cada modo y límite. Cada fila del CSV corresponde a una JVM cliente nueva.
+
+```bash
+(
+  set -e
+  first=1
+  for limit in 64 512; do
+    for mode in pool future virtual structured async; do
+      row=$(java --enable-preview -Xms128m -Xmx128m -cp out \
+        poc.concurrency.HttpBenchmark "$mode" 8080 "$limit" burst 5000)
+      if [ "$first" -eq 1 ]; then
+        printf '%s\n' "$row"
+        first=0
+      else
+        printf '%s\n' "$row" | tail -n 1
+      fi
+    done
+  done
+) > out/http-matrix.csv
+```
+
+Puedes repetir la matriz con una capacidad mayor del servidor para ver cómo cambia el resultado. Para medir carga sostenida, `rate` recibe las solicitudes programadas por segundo y la duración en segundos. Este ejemplo prueba dos tasas durante 30 segundos. Cambia `async` por cualquiera de los otros modos para repetir el escenario.
+
+```bash
+for rps in 1000 3000; do
+  java --enable-preview -Xms128m -Xmx128m -cp out \
+    poc.concurrency.HttpBenchmark async 8080 64 rate "$rps" 30 > "out/http-rate-$rps.csv"
+done
+```
+
+- **`offered`, `completed` y `completed_in_window`** separan las llegadas programadas, los resultados totales tras drenar las pendientes y los resultados que llegaron dentro de la ventana de carga. Al llenarse el límite de concurrencia, las llegadas programadas quedan pendientes hasta obtener un cupo.
+- **`goodput_rps`** mide respuestas HTTP 2xx por segundo dentro de la ventana. El CSV distingue HTTP no 2xx, timeouts y otros errores de I/O. Puedes agregar un timeout en milisegundos al final del comando. El valor por defecto es 3.000 ms y rige desde el envío HTTP. Para comprobar el conteo de HTTP 503, inicia el servidor con un cuarto argumento como `10`.
+- **`p50_ms`, `p95_ms` y `p99_ms`** miden la latencia desde la llegada programada hasta el resultado, incluidos errores. En `burst`, todas las llegadas se programan para el inicio. En `rate`, se espacian a intervalos regulares. La latencia incluye la espera por un cupo del cliente y la cola del servidor.
+- **`peak_in_flight` y `rss_peak_kib`** registran el pico de cupos ocupados y, en Linux, el máximo RSS del proceso cliente hasta la lectura del CSV, incluido el calentamiento. Fuera de Linux se deja el campo RSS vacío.
+
+### Cancelar un pedido con tres llamadas HTTP
+
+Con el mismo servidor, el cliente de ejemplo consulta detalles, precio e inventario dentro de un `StructuredTaskScope`. `failure` fuerza un HTTP 503 del servicio de precios. `deadline` impone un plazo total de 750 ms mientras inventario tarda 2.000 ms. Ejecuta cada escenario por separado y espera que termine el trabajo remoto antes de repetirlo.
+
+```bash
+java --enable-preview -cp out poc.concurrency.HttpCancellation 8080 failure
+java --enable-preview -cp out poc.concurrency.HttpCancellation 8080 deadline
+```
+
+La demo imprime cuánto tardó en cerrarse el scope, confirma si la llamada de inventario fue interrumpida en el cliente y consulta cuántas llamadas de inventario siguen ejecutándose en el servidor. La interrupción cancela la espera local. Para detener trabajo que el servidor ya empezó, la aplicación remota tendría que cooperar. [Documentación de `HttpClient`](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.html)
+
 ## Comprobar la cancelación estructurada
 
 ```bash
