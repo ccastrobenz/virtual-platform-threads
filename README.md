@@ -86,10 +86,27 @@ for rps in 1000 3000; do
 done
 ```
 
-- **`offered`, `completed` y `completed_in_window`** separan las llegadas programadas, los resultados totales tras drenar las pendientes y los resultados que llegaron dentro de la ventana de carga. Al llenarse el límite de concurrencia, las llegadas programadas quedan pendientes hasta obtener un cupo.
+- **`offered`, `completed` y `completed_in_window`** separan las llegadas programadas, los resultados HTTP tras drenar las pendientes y los resultados que llegaron dentro de la ventana de carga. Los resultados incluyen los errores HTTP, de transporte y por timeout.
 - **`goodput_rps`** mide respuestas HTTP 2xx por segundo dentro de la ventana. El CSV distingue HTTP no 2xx, timeouts y otros errores de I/O. Puedes agregar un timeout en milisegundos al final del comando. El valor por defecto es 3.000 ms y rige desde el envío HTTP. Para comprobar el conteo de HTTP 503, inicia el servidor con un cuarto argumento como `10`.
 - **`p50_ms`, `p95_ms` y `p99_ms`** miden la latencia desde la llegada programada hasta el resultado, incluidos errores. En `burst`, todas las llegadas se programan para el inicio. En `rate`, se espacian a intervalos regulares. La latencia incluye la espera por un cupo del cliente y la cola del servidor.
 - **`peak_in_flight` y `rss_peak_kib`** registran el pico de cupos ocupados y, en Linux, el máximo RSS del proceso cliente hasta la lectura del CSV, incluido el calentamiento. Fuera de Linux se deja el campo RSS vacío.
+
+### Comparar políticas de cola bajo saturación
+
+En `rate`, las llegadas se acumulan por defecto hasta obtener un cupo. `--queue N` limita a `N` las solicitudes pendientes por un cupo. El cliente atiende las pendientes por orden de llegada y rechaza las nuevas cuando se llenan los cupos y la cola. Con `--queue 0`, cada llegada requiere un cupo inmediato. La opción funciona con los cinco modos.
+
+Con el servidor de 30 ms y capacidad 64 descrito arriba, compara las tres políticas a 3.000 llegadas/s durante cinco segundos.
+
+```bash
+java --enable-preview -Xms128m -Xmx128m -cp out \
+  poc.concurrency.HttpBenchmark async 8080 64 rate 3000 5 > out/http-queue-default.csv
+java --enable-preview -Xms128m -Xmx128m -cp out \
+  poc.concurrency.HttpBenchmark async 8080 64 rate 3000 5 --queue 128 > out/http-queue-128.csv
+java --enable-preview -Xms128m -Xmx128m -cp out \
+  poc.concurrency.HttpBenchmark async 8080 64 rate 3000 5 --queue 0 > out/http-queue-0.csv
+```
+
+El CSV añade `queue_limit`, `peak_queued` y `rejected`. Con la política por defecto, los dos campos de cola quedan vacíos. Con cualquiera de las políticas, `offered = completed + rejected`. Los percentiles solo incluyen solicitudes admitidas, así que conviene leer el p95 junto con `rejected` y `goodput_rps`. El límite acota la cola de espera del cliente. El benchmark conserva un registro por llegada para calcular los percentiles y mantiene el mismo límite de solicitudes en vuelo.
 
 ### Cancelar un pedido con tres llamadas HTTP
 

@@ -9,6 +9,8 @@ import java.net.http.HttpTimeoutException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
@@ -25,10 +27,12 @@ import java.util.function.IntConsumer;
 
 public final class HttpBenchmark {
     private static final long NANOS_PER_SECOND = 1_000_000_000;
+    private static final int UNBOUNDED_QUEUE = -1;
     private static final String USAGE = """
             Uso: HttpBenchmark MODO PUERTO LIMITE burst LLAMADAS [TIMEOUT_MS]
-                 HttpBenchmark MODO PUERTO LIMITE rate LLAMADAS_POR_SEG SEGUNDOS [TIMEOUT_MS]
+                 HttpBenchmark MODO PUERTO LIMITE rate LLAMADAS_POR_SEG SEGUNDOS [TIMEOUT_MS] [--queue N]
             Modos: pool | future | virtual | structured | async. Timeout por defecto: 3000 ms.
+            --queue N limita las llegadas pendientes. Con 0, se rechaza si no hay cupo inmediato.
             """;
     private static final HttpResponse.BodyHandler<Void> DISCARD_BODY = HttpResponse.BodyHandlers.discarding();
 
@@ -52,9 +56,10 @@ public final class HttpBenchmark {
                 throw new IOException("El servidor local no respondió correctamente a /health");
             }
             var request = request(options.port(), "/call", options.timeoutMs());
-            var warmup = new Trial(client, request, Math.min(options.limit(), options.calls()), options.limit(), 0);
+            var warmup = new Trial(client, request, Math.min(options.limit(), options.calls()), options.limit(), 0,
+                    UNBOUNDED_QUEUE);
             warmup.run(options.mode());
-            var trial = new Trial(client, request, options.calls(), options.limit(), options.rate());
+            var trial = new Trial(client, request, options.calls(), options.limit(), options.rate(), options.queueLimit());
             trial.run(options.mode());
             trial.writeCsv(options);
         }
@@ -75,19 +80,22 @@ public final class HttpBenchmark {
         private final HttpRequest request;
         private final int limit;
         private final int rate;
+        private final int queueLimit;
         private final Semaphore slots;
         private final AtomicInteger active = new AtomicInteger();
         private final AtomicInteger peak = new AtomicInteger();
         private final Outcome[] outcomes;
         private final long[] latencyNanos;
+        private int peakQueued;
         private long start;
         private long elapsed;
 
-        Trial(HttpClient client, HttpRequest request, int calls, int limit, int rate) {
+        Trial(HttpClient client, HttpRequest request, int calls, int limit, int rate, int queueLimit) {
             this.client = client;
             this.request = request;
             this.limit = limit;
             this.rate = rate;
+            this.queueLimit = queueLimit;
             this.slots = new Semaphore(limit);
             this.outcomes = new Outcome[calls];
             this.latencyNanos = new long[calls];
@@ -103,9 +111,9 @@ public final class HttpBenchmark {
                         if (mode == Mode.POOL) {
                             dispatch(index -> executor.execute(() -> send(index)));
                         } else {
-                            var stages = new CompletableFuture<?>[outcomes.length];
-                            dispatch(index -> stages[index] = CompletableFuture.runAsync(() -> send(index), executor));
-                            CompletableFuture.allOf(stages).join();
+                            var stages = new ArrayList<CompletableFuture<Void>>();
+                            dispatch(index -> stages.add(CompletableFuture.runAsync(() -> send(index), executor)));
+                            CompletableFuture.allOf(stages.toArray(CompletableFuture<?>[]::new)).join();
                         }
                     }
                 }
@@ -133,22 +141,55 @@ public final class HttpBenchmark {
         }
 
         private void dispatch(IntConsumer submit) throws InterruptedException {
+            if (queueLimit != UNBOUNDED_QUEUE) {
+                dispatchWithBoundedQueue(submit);
+                return;
+            }
             for (int index = 0; index < outcomes.length; index++) {
                 waitUntil(dueNanos(index));
                 slots.acquire();
-                peak.accumulateAndGet(active.incrementAndGet(), Math::max);
-                submit.accept(index);
+                admit(index, submit);
             }
+        }
+
+        private void dispatchWithBoundedQueue(IntConsumer submit) throws InterruptedException {
+            var pending = new ArrayDeque<Integer>();
+            for (int index = 0; index < outcomes.length; index++) {
+                long due = dueNanos(index);
+                // Atiende primero las llegadas pendientes mientras esperas la siguiente.
+                while (!pending.isEmpty()
+                        && slots.tryAcquire(Math.max(0, due - (System.nanoTime() - start)), TimeUnit.NANOSECONDS)) {
+                    admit(pending.removeFirst(), submit);
+                }
+                waitUntil(due);
+                if (pending.isEmpty() && slots.tryAcquire()) {
+                    admit(index, submit);
+                } else if (pending.size() < queueLimit) {
+                    pending.addLast(index);
+                    peakQueued = Math.max(peakQueued, pending.size());
+                } else {
+                    outcomes[index] = Outcome.REJECTED;
+                }
+            }
+            while (!pending.isEmpty()) {
+                slots.acquire();
+                admit(pending.removeFirst(), submit);
+            }
+        }
+
+        private void admit(int index, IntConsumer submit) {
+            peak.accumulateAndGet(active.incrementAndGet(), Math::max);
+            submit.accept(index);
         }
 
         private void waitUntil(long offsetNanos) throws InterruptedException {
             long remaining = offsetNanos - (System.nanoTime() - start);
-            while (remaining > 0) {
+            while (remaining > 0 && !Thread.currentThread().isInterrupted()) {
                 LockSupport.parkNanos(remaining);
-                if (Thread.interrupted()) {
-                    throw new InterruptedException();
-                }
                 remaining = offsetNanos - (System.nanoTime() - start);
+            }
+            if (Thread.interrupted()) {
+                throw new InterruptedException();
             }
         }
 
@@ -201,6 +242,7 @@ public final class HttpBenchmark {
 
         void writeCsv(Options options) {
             var counts = new int[Outcome.values().length];
+            int completed = 0;
             int completedInWindow = 0;
             int successfulInWindow = 0;
             long windowNanos = options.rate() == 0 ? elapsed : options.seconds() * NANOS_PER_SECOND;
@@ -210,30 +252,41 @@ public final class HttpBenchmark {
                     throw new IllegalStateException("Falta el resultado de la llamada " + index);
                 }
                 counts[outcome.ordinal()]++;
-                if (dueNanos(index) + latencyNanos[index] <= windowNanos) {
+                if (outcome == Outcome.REJECTED) {
+                    continue;
+                }
+                long latency = latencyNanos[index];
+                latencyNanos[completed++] = latency;
+                if (dueNanos(index) + latency <= windowNanos) {
                     completedInWindow++;
                     if (outcome == Outcome.OK) {
                         successfulInWindow++;
                     }
                 }
             }
-            Arrays.sort(latencyNanos);
+            Arrays.sort(latencyNanos, 0, completed);
             double duration = elapsed / (double) NANOS_PER_SECOND;
             double window = windowNanos / (double) NANOS_PER_SECOND;
             System.out.println("mode,pattern,limit,target_rps,window_s,elapsed_s,offered,completed,ok,"
                     + "http_errors,timeouts,io_errors,completed_in_window,peak_in_flight,goodput_rps,"
-                    + "p50_ms,p95_ms,p99_ms,rss_peak_kib");
+                    + "p50_ms,p95_ms,p99_ms,rss_peak_kib,queue_limit,peak_queued,rejected");
             System.out.printf(Locale.ROOT,
-                    "%s,%s,%d,%d,%.3f,%.3f,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%.2f,%.2f,%s%n",
+                    "%s,%s,%d,%d,%.3f,%.3f,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%s,%s,%s,%s,%s,%s,%d%n",
                     options.mode().name().toLowerCase(Locale.ROOT), rate == 0 ? "burst" : "rate",
-                    limit, rate, window, duration, outcomes.length, Arrays.stream(counts).sum(),
+                    limit, rate, window, duration, outcomes.length, completed,
                     counts[Outcome.OK.ordinal()], counts[Outcome.HTTP_ERROR.ordinal()], counts[Outcome.TIMEOUT.ordinal()],
                     counts[Outcome.IO_ERROR.ordinal()], completedInWindow, peak.get(), successfulInWindow / window,
-                    percentile(0.50), percentile(0.95), percentile(0.99), peakRssKiB());
+                    percentile(0.50, completed), percentile(0.95, completed), percentile(0.99, completed), peakRssKiB(),
+                    queueLimit == UNBOUNDED_QUEUE ? "" : Integer.toString(queueLimit),
+                    queueLimit == UNBOUNDED_QUEUE ? "" : Integer.toString(peakQueued), counts[Outcome.REJECTED.ordinal()]);
         }
 
-        private double percentile(double quantile) {
-            return latencyNanos[(int) Math.ceil(latencyNanos.length * quantile) - 1] / 1_000_000.0;
+        private String percentile(double quantile, int completed) {
+            if (completed == 0) {
+                return "";
+            }
+            double millis = latencyNanos[(int) Math.ceil(completed * quantile) - 1] / 1_000_000.0;
+            return String.format(Locale.ROOT, "%.2f", millis);
         }
     }
 
@@ -252,9 +305,10 @@ public final class HttpBenchmark {
 
     private enum Mode { POOL, FUTURE, VIRTUAL, STRUCTURED, ASYNC }
 
-    private enum Outcome { OK, HTTP_ERROR, TIMEOUT, IO_ERROR }
+    private enum Outcome { OK, HTTP_ERROR, TIMEOUT, IO_ERROR, REJECTED }
 
-    private record Options(Mode mode, int port, int limit, int calls, int rate, int seconds, int timeoutMs) {
+    private record Options(Mode mode, int port, int limit, int calls, int rate, int seconds, int timeoutMs,
+                           int queueLimit) {
         static Options parse(String[] args) {
             if (args.length < 5) {
                 throw new IllegalArgumentException("Faltan argumentos");
@@ -267,24 +321,34 @@ public final class HttpBenchmark {
             int limit = positive(args[2]);
             int amount = positive(args[4]);
             return switch (args[3]) {
-                case "burst" -> new Options(mode, port, limit, amount, 0, 0, readTimeout(args, 5));
+                case "burst" -> new Options(mode, port, limit, amount, 0, 0, readTimeout(args, 5, args.length),
+                        UNBOUNDED_QUEUE);
                 case "rate" -> {
                     if (args.length < 6) {
                         throw new IllegalArgumentException("Falta la duración de la carga sostenida");
                     }
                     int seconds = positive(args[5]);
+                    int end = args.length;
+                    int queueLimit = UNBOUNDED_QUEUE;
+                    if (end >= 8 && args[end - 2].equals("--queue")) {
+                        queueLimit = Integer.parseInt(args[end - 1]);
+                        if (queueLimit < 0) {
+                            throw new IllegalArgumentException("--queue debe ser cero o un entero positivo");
+                        }
+                        end -= 2;
+                    }
                     yield new Options(mode, port, limit, Math.multiplyExact(amount, seconds), amount, seconds,
-                            readTimeout(args, 6));
+                            readTimeout(args, 6, end), queueLimit);
                 }
                 default -> throw new IllegalArgumentException("Patrón desconocido: " + args[3]);
             };
         }
 
-        private static int readTimeout(String[] args, int index) {
-            if (args.length > index + 1) {
+        private static int readTimeout(String[] args, int index, int end) {
+            if (end > index + 1) {
                 throw new IllegalArgumentException("Demasiados argumentos");
             }
-            return args.length == index ? 3_000 : positive(args[index]);
+            return end == index ? 3_000 : positive(args[index]);
         }
 
         private static int positive(String arg) {
